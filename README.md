@@ -32,16 +32,22 @@ Production-ready version with enhanced error handling and monitoring.
 - Execution statistics and timing
 - Detailed logging
 
-### 3. `usp_LoadBettingOutcomeDW.sql`
-Stored procedure for scheduled and repeatable ETL operations.
+### 3. `usp_LoadBettingOutcomeDW.sql` ⭐ RECOMMENDED
+Stored procedure with batch processing for scheduled and repeatable ETL operations.
 
-**Use Case:** Daily/scheduled ETL jobs via SQL Server Agent
+**Use Case:** Daily/scheduled ETL jobs via SQL Server Agent - handles large datasets efficiently
 
 **Features:**
+- ✅ **Batch Processing** - Processes records in configurable chunks (default 10,000)
+- ✅ **Fully Rerunnable** - Automatically skips already processed records
+- ✅ **Resume Capability** - Can be safely interrupted and resumed
+- ✅ **Progress Tracking** - Real-time logging of batch progress
 - Parameterized for full or incremental loads
+- Configurable batch size (@BatchSize parameter)
 - Debug mode for testing
 - Automatic batch tracking
-- Comprehensive error handling
+- Comprehensive error handling with recovery guidance
+- Performance metrics (rows/second)
 - Execution summary result set
 - Ready for SQL Server Agent scheduling
 
@@ -129,7 +135,7 @@ Stored procedure for scheduled and repeatable ETL operations.
 -- Includes full error handling
 ```
 
-### Option 3: Stored Procedure (Recommended)
+### Option 3: Stored Procedure with Batch Processing (⭐ RECOMMENDED)
 
 #### Initial Setup
 ```sql
@@ -142,23 +148,53 @@ GO
 #### Full Load (First Time)
 ```sql
 EXEC usp_LoadBettingOutcomeDW
-    @DaysBack = NULL,  -- NULL = full load
-    @Debug = 1;        -- 1 = show debug info
+    @DaysBack = NULL,    -- NULL = full load
+    @BatchSize = 10000,  -- Process 10,000 records per batch
+    @Debug = 1;          -- 1 = show debug info
 ```
 
 #### Incremental Load (Daily)
 ```sql
 EXEC usp_LoadBettingOutcomeDW
-    @DaysBack = 1,     -- Last 1 day
-    @Debug = 0;        -- 0 = production mode
+    @DaysBack = 1,       -- Last 1 day
+    @BatchSize = 10000,  -- Process 10,000 records per batch
+    @Debug = 0;          -- 0 = production mode
 ```
 
 #### Incremental Load (Weekly)
 ```sql
 EXEC usp_LoadBettingOutcomeDW
-    @DaysBack = 7,     -- Last 7 days
+    @DaysBack = 7,       -- Last 7 days
+    @BatchSize = 50000,  -- Larger batches for weekly loads
     @Debug = 0;
 ```
+
+#### Resume Interrupted Load (Rerunnable)
+```sql
+-- If the load was interrupted or failed, simply rerun the same command
+-- The procedure automatically skips already processed records
+EXEC usp_LoadBettingOutcomeDW
+    @DaysBack = NULL,
+    @BatchSize = 10000,
+    @Debug = 0;
+```
+
+### Batch Size Guidelines
+
+Choose batch size based on your dataset:
+
+| Dataset Size | Recommended Batch Size |
+|--------------|------------------------|
+| < 100K records | 10,000 |
+| 100K - 1M records | 50,000 |
+| > 1M records | 100,000 |
+
+**Factors to Consider:**
+- Available server memory
+- Network speed (if databases are on different servers)
+- Transaction log size
+- Concurrent database activity
+- Start with 10,000 and adjust based on performance
 
 ## SQL Server Agent Job Setup
 
@@ -184,7 +220,8 @@ EXEC usp_LoadBettingOutcomeDW
 5. **Command:**
 ```sql
 EXEC [dbo].[usp_LoadBettingOutcomeDW]
-    @DaysBack = 1,
+    @DaysBack = 1,       -- Daily incremental load
+    @BatchSize = 10000,  -- Process in batches of 10,000
     @Debug = 0;
 ```
 
@@ -263,6 +300,65 @@ The following columns in the DW table are currently set to NULL:
 - The CREATE TABLE statement shows **CFB** database
 - **Verify and update database names** for your environment
 
+## Rerunnability & Recovery
+
+### ✅ Safe to Rerun
+The stored procedure (`usp_LoadBettingOutcomeDW`) is **fully rerunnable**:
+
+- **Automatic Skip Logic**: Uses `LEFT JOIN` to check existing records before inserting
+- **No Duplicate Risk**: Skips any `BettingOutcomeID` already in the data warehouse
+- **Resume from Failure**: If interrupted, simply rerun with the same parameters
+- **Progress Preserved**: Previously loaded batches remain intact
+
+### Recovery Scenarios
+
+#### Scenario 1: Job Times Out or is Cancelled
+```sql
+-- Simply rerun the same command - it will continue where it left off
+EXEC usp_LoadBettingOutcomeDW
+    @DaysBack = NULL,
+    @BatchSize = 10000,
+    @Debug = 0;
+
+-- The procedure will:
+-- 1. Count remaining unprocessed records
+-- 2. Process only the records not yet loaded
+-- 3. Skip all previously processed records
+```
+
+#### Scenario 2: Error During Processing
+```sql
+-- Check the error message in the output
+-- Fix any underlying issues (network, permissions, etc.)
+-- Rerun the exact same command
+EXEC usp_LoadBettingOutcomeDW
+    @DaysBack = NULL,
+    @BatchSize = 10000,
+    @Debug = 1;  -- Use debug mode to see progress
+
+-- The procedure will resume from where it stopped
+```
+
+#### Scenario 3: Verify What's Remaining
+```sql
+-- Check how many records still need to be processed
+SELECT COUNT(*)
+FROM [SoccerProd].[dbo].[BettingOutcomeArchive] bo
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM [Soccer_dw_nightly].[dbo].[BettingOutcomeDW] dw
+    WHERE dw.BettingOutcomeID = bo.BettingOutcomeId
+);
+```
+
+### Batch Processing Benefits
+
+1. **Memory Efficient**: Processes large datasets without overwhelming memory
+2. **Progress Tracking**: See real-time batch completion messages
+3. **Interruptible**: Can stop and resume without data loss
+4. **Performance Tuning**: Adjust batch size based on system performance
+5. **Transaction Size**: Smaller transactions reduce log file growth
+
 ## Troubleshooting
 
 ### Duplicate Key Errors
@@ -276,10 +372,17 @@ HAVING COUNT(*) > 1;
 ```
 
 ### Performance Issues
-- Check if indexes exist on join columns in source database
-- Review execution plan in SSMS
-- Consider running during off-peak hours
-- For very large loads, implement batching (process in chunks)
+- **Adjust Batch Size**: Try larger batches (50,000 or 100,000) for better throughput
+- **Check Indexes**: Ensure indexes exist on join columns in source database
+- **Review Execution Plan**: Use SSMS to analyze query performance
+- **Off-Peak Hours**: Run during low-activity periods
+- **Monitor Progress**: Use `@Debug = 1` to see per-batch timing
+- **Network Speed**: If databases are on different servers, network may be bottleneck
+```sql
+-- Try different batch sizes to find optimal performance
+EXEC usp_LoadBettingOutcomeDW @DaysBack = NULL, @BatchSize = 50000, @Debug = 1;
+EXEC usp_LoadBettingOutcomeDW @DaysBack = NULL, @BatchSize = 100000, @Debug = 1;
+```
 
 ### Connection Issues
 - Verify linked server configuration if databases are on different servers
